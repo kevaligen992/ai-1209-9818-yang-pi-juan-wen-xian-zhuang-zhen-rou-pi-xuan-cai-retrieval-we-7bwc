@@ -18,6 +18,15 @@ class OptimisticConcurrencyError(RuntimeError):
     """Raised when expected checkpoint version/generation conflicts with live state."""
 
 
+class StagedBatchFencedError(OptimisticConcurrencyError):
+    """Raised when an incomplete batch started before a rollback attempts to promote.
+
+    A generation bump (rollback or retraction) isolates the branch a staged
+    batch was opened on; even if the batch's remaining depot deliveries arrive
+    afterwards it must never become the official leaderboard or training step.
+    """
+
+
 @dataclass(frozen=True)
 class CheckpointRecord:
     """Persisted ranker and reduced-pool snapshot stored in curate_versions."""
@@ -129,4 +138,76 @@ class RollbackResult:
             "from_version": self.from_version, "to_version": self.to_version,
             "previous_generation": self.previous_generation, "new_generation": self.new_generation,
             "restored_checkpoint": self.restored_checkpoint.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class StagedBatchState:
+    """In-flight multi-delivery batch accumulated before all depots report in.
+
+    ``opened_version`` / ``opened_generation`` record the checkpoint fence the
+    batch was opened on. Preview is always allowed, but the official leaderboard
+    and ranker/training update only take effect once every expected depot has
+    delivered and the fence is still live.
+    """
+
+    batch_key: str
+    query_id: str
+    window_cutoff_ts: int
+    expected_depots: tuple[str, ...]
+    opened_version: int
+    opened_generation: int
+    micro_batch_size: int
+    target_profile: dict[str, float]
+    candidate_count: int
+    received_depots: tuple[str, ...]
+    deliveries: int
+
+    @property
+    def missing_depots(self) -> tuple[str, ...]:
+        return tuple(d for d in self.expected_depots if d not in self.received_depots)
+
+    @property
+    def is_complete(self) -> bool:
+        return not self.missing_depots
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "batch_key": self.batch_key,
+            "query_id": self.query_id,
+            "window_cutoff_ts": self.window_cutoff_ts,
+            "expected_depots": list(self.expected_depots),
+            "received_depots": list(self.received_depots),
+            "missing_depots": list(self.missing_depots),
+            "is_complete": self.is_complete,
+            "deliveries": self.deliveries,
+            "candidate_count": self.candidate_count,
+            "opened_version": self.opened_version,
+            "opened_generation": self.opened_generation,
+        }
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Outcome of one depot delivery against a staged batch.
+
+    ``stage`` is ``"preview"`` while material is missing: the board is computed
+    for inspection only and nothing is committed. It flips to ``"official"``
+    when the final depot arrives, committing the leaderboard and training step
+    in one transactional step.
+    """
+
+    batch_key: str
+    stage: str
+    staged: StagedBatchState
+    committed: bool
+    commit: CommitResult | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "batch_key": self.batch_key,
+            "stage": self.stage,
+            "staged": self.staged.to_dict(),
+            "committed": self.committed,
+            "commit": self.commit.to_dict() if self.commit is not None else None,
         }

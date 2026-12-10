@@ -46,6 +46,12 @@ Top-level orchestration lives in `pipeline.py`, HTTP routing in `http_api.py`, a
 | `POST` | `/api/v1/vellum/rank-commit` | Execute causal batching, guarding, exact shard reduction, weight update, and commit |
 | `POST` | `/api/v1/vellum/retract` | Subtract a late or defective depot shard and bump generation |
 | `POST` | `/api/v1/vellum/rollback` | Restore a historical checkpoint and isolate stale downstream accumulators |
+| `GET` | `/api/v1/vellum/staged` | List in-flight multi-delivery batches and their missing depots |
+| `POST` | `/api/v1/vellum/preview` | Preview a partially delivered batch without committing |
+
+### Staged deliveries & edge-acid credibility
+
+Supplying `expected_depots` turns `rank-commit` into a staged multi-delivery endpoint: partial deliveries return a `preview` stage (checkpoint and ranker untouched), and when the last depot arrives the official leaderboard plus ranker weight update commit atomically and match a single-shot commit exactly. A rollback or retraction fences any incomplete batch so it can never be promoted afterwards. Edge-acid hides remain rankable but carry a reduced per-hide credibility applied to both scoring and ranker training; `fault-replay` reports the staged-vs-whole p95 and peak-memory ratios, budgeted at ≤ +20%.
 
 ## Phase-2 Roadmap
 

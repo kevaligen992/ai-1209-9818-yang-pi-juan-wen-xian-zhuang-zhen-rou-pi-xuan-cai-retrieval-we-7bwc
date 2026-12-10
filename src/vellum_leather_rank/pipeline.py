@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .acid_skin_guard.contracts import AcidGuardConfig, StaleShardVersionError
 from .acid_skin_guard.service import AcidSkinGuardService
@@ -17,13 +17,17 @@ from .curate_ckpt_store.contracts import (
     CommitRequest,
     CurateStoreError,
     OptimisticConcurrencyError,
+    StagedBatchFencedError,
+    StagedBatchState,
 )
 from .curate_ckpt_store.service import CurateCkptStoreService
 from .folio_parity_bench.service import FolioParityBenchService, generate_synthetic_pool
-from .folio_query_batch.contracts import BatchSliceSpec
+from .folio_query_batch.contracts import BatchSliceSpec, HideCandidate, TargetProfile
 from .folio_query_batch.service import FolioQueryBatchService
 from .tannage_feat_norm.contracts import TannageNormConfig
 from .tannage_feat_norm.service import TannageFeatNormService
+
+STAGED_DELIVERY_KEYS = ("expected_depots", "expected_depot_ids")
 
 
 class VellumLeatherRankPipeline:
@@ -52,6 +56,9 @@ class VellumLeatherRankPipeline:
         self._parity = FolioParityBenchService()
         self._batch_partials: dict[str, dict[str, ShardPartial]] = {}
         self._batch_summaries: dict[str, ReducedPoolSummary] = {}
+        self._staged_batches: dict[str, StagedBatchState] = {}
+        self._staged_parsed: dict[str, tuple[HideCandidate, ...]] = {}
+        self._fenced_batches: set[str] = set()
 
     @property
     def store(self) -> CurateCkptStoreService:
@@ -76,6 +83,71 @@ class VellumLeatherRankPipeline:
         )
         self._guard.sync_version(active.version_id, active.generation)
 
+    def _evaluate(
+        self,
+        batch_key: str,
+        query_id: str,
+        cutoff_ts: int,
+        micro_size: int,
+        target: TargetProfile,
+        parsed: Sequence[HideCandidate],
+        exp_ver: int,
+        exp_gen: int,
+        note: str,
+        commit: bool,
+    ) -> tuple[dict[str, Any], dict[str, ShardPartial], ReducedPoolSummary]:
+        """Evaluate a batch and return the receipt plus partials/summary for caching."""
+        prepared = self._batcher.prepare_batch(
+            parsed, BatchSliceSpec(query_id, cutoff_ts, micro_size)
+        )
+        decisions = self._guard.evaluate_depot_shards(prepared.depot_shards, exp_ver, exp_gen)
+        credibilities = self._guard.candidate_credibilities(
+            prepared.depot_shards, decisions=decisions
+        )
+        cohort_stats, normalized = self._norm.normalize_cohort(
+            prepared.active_candidates, target, confidences=credibilities
+        )
+        attenuations = {d_id: dec.attenuation_factor for d_id, dec in decisions.items()}
+
+        cur = self._ranker.state
+        partials, summary = self._reducer.reduce_by_depots(
+            normalized, weights=cur.weights, bias=cur.bias, attenuations=attenuations
+        )
+        distribution = self._guard.normalize_ranked_candidates(
+            summary.ranked_candidates, exp_ver, exp_gen
+        )
+        clean_feats = [f for f in normalized if f.active and attenuations.get(f.depot_id, 1.0) > 0.0]
+        pkt = self._ranker.compute_micro_grad(f"pkt:{batch_key}", clean_feats, state_override=cur)
+        shadow = BindingRankAccService(config=self._ranker.config, initial_state=cur)
+        update_receipt = shadow.apply_packets([pkt])
+
+        receipt: dict[str, Any] = {
+            "commit": None,
+            "batch": prepared.summary(),
+            "cohort_active": cohort_stats.active_count,
+            "summary": summary.to_dict(),
+            "distribution": distribution.to_dict(),
+            "guard_decisions": {k: v.to_dict() for k, v in decisions.items()},
+            "ranker_update": update_receipt.to_dict(),
+            "credibilities": {
+                c.lot_id: round(credibilities.get(c.lot_id, 1.0), 6)
+                for c in prepared.active_candidates
+            },
+        }
+        if commit:
+            commit_res = self._store.commit_batch(CommitRequest(
+                batch_key=batch_key, query_id=query_id, expected_version=exp_ver,
+                expected_generation=exp_gen, next_state=update_receipt.updated_state,
+                summary=summary, guard_decisions=tuple(decisions.values()),
+                note=note,
+            ))
+            self._sync_downstream()
+            receipt["commit"] = commit_res.to_dict()
+            if not commit_res.idempotent_replay:
+                self._batch_partials[batch_key] = partials
+                self._batch_summaries[batch_key] = summary
+        return receipt, partials, summary
+
     def submit_rank_commit(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Run full causal batching, normalization, guarding, reduction, update, and commit."""
         with self._lock:
@@ -94,43 +166,176 @@ class VellumLeatherRankPipeline:
             exp_gen = int(payload.get("expected_generation", active_ckpt.generation))
             self._guard.verify_ranker_version(exp_ver, exp_gen)
 
-            prepared = self._batcher.prepare_batch(
-                parsed, BatchSliceSpec(query_id, cutoff_ts, micro_size)
-            )
-            cohort_stats, normalized = self._norm.normalize_cohort(prepared.active_candidates, target)
-            decisions = self._guard.evaluate_depot_shards(prepared.depot_shards, exp_ver, exp_gen)
-            attenuations = {d_id: dec.attenuation_factor for d_id, dec in decisions.items()}
+            note = str(payload.get("note", f"rank-commit:{query_id}"))
+            expected_depots = self._parse_expected_depots(payload)
+            if expected_depots is not None:
+                return self._submit_delivery(
+                    payload=payload, batch_key=batch_key, query_id=query_id,
+                    cutoff_ts=cutoff_ts, micro_size=micro_size, target=target,
+                    parsed=parsed, exp_ver=exp_ver, exp_gen=exp_gen, note=note,
+                    expected_depots=expected_depots,
+                )
 
-            cur = self._ranker.state
-            partials, summary = self._reducer.reduce_by_depots(
-                normalized, weights=cur.weights, bias=cur.bias, attenuations=attenuations
+            receipt, _partials, _summary = self._evaluate(
+                batch_key, query_id, cutoff_ts, micro_size, target, parsed,
+                exp_ver, exp_gen, note, commit=True,
             )
-            distribution = self._guard.normalize_ranked_candidates(
-                summary.ranked_candidates, exp_ver, exp_gen
+            return receipt
+
+    @staticmethod
+    def _parse_expected_depots(payload: Mapping[str, Any]) -> tuple[str, ...] | None:
+        """Extract an explicit expected-depot manifest when the caller supplies one."""
+        for key in ("expected_depots", "expected_depot_ids"):
+            raw = payload.get(key)
+            if raw is None:
+                continue
+            if not isinstance(raw, (list, tuple)) or not raw:
+                raise CurateStoreError(f"{key} must be a non-empty list of depot ids")
+            depots = tuple(sorted(str(item).strip() for item in raw))
+            if any(not d for d in depots):
+                raise CurateStoreError(f"{key} contains an empty depot id")
+            if len(set(depots)) != len(depots):
+                raise CurateStoreError(f"{key} contains duplicate depot ids")
+            return depots
+        return None
+
+    def _submit_delivery(
+        self,
+        payload: Mapping[str, Any],
+        batch_key: str,
+        query_id: str,
+        cutoff_ts: int,
+        micro_size: int,
+        target: TargetProfile,
+        parsed: Sequence[HideCandidate],
+        exp_ver: int,
+        exp_gen: int,
+        note: str,
+        expected_depots: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """Stage a partial delivery, previewing at any time but committing only once complete."""
+        existing = self._staged_batches.get(batch_key)
+        if batch_key in self._fenced_batches:
+            # The batch was opened before a generation bump and never completed;
+            # it stays dead even if its remaining depots later report in.
+            raise StagedBatchFencedError(
+                f"Batch {batch_key} was fenced by a rollback while incomplete and "
+                "can never be promoted to the official board"
             )
-            clean_feats = [f for f in normalized if f.active and attenuations.get(f.depot_id, 1.0) > 0.0]
-            pkt = self._ranker.compute_micro_grad(f"pkt:{batch_key}", clean_feats, state_override=cur)
-            shadow = BindingRankAccService(config=self._ranker.config, initial_state=cur)
-            update_receipt = shadow.apply_packets([pkt])
+        if existing is not None and (existing.opened_version, existing.opened_generation) != self._live_fence():
+            # A rollback or retraction bumped the generation while this batch was
+            # still incomplete: even the remaining deliveries cannot revive it.
+            self._staged_batches.pop(batch_key, None)
+            self._staged_parsed.pop(batch_key, None)
+            raise StagedBatchFencedError(
+                f"Staged batch {batch_key} was fenced away by a generation bump; "
+                "an incomplete batch cannot be promoted after rollback or retraction"
+            )
+        if existing is not None:
+            if existing.query_id != query_id or existing.window_cutoff_ts != cutoff_ts:
+                raise CurateStoreError(
+                    f"Staged batch {batch_key} is already bound to query {existing.query_id}"
+                )
+            if existing.expected_depots != expected_depots:
+                raise CurateStoreError(
+                    f"Staged batch {batch_key} expected depots {existing.expected_depots} "
+                    f"but delivery declared {expected_depots}"
+                )
+            if (exp_ver, exp_gen) != (existing.opened_version, existing.opened_generation):
+                raise StagedBatchFencedError(
+                    f"Staged batch {batch_key} was opened at v{existing.opened_version}"
+                    f"/g{existing.opened_generation} but delivery carries v{exp_ver}/g{exp_gen}"
+                )
+            merged = list(self._staged_parsed[batch_key])
+            received = set(existing.received_depots)
+        else:
+            # A brand-new delivery must open on the live checkpoint: an old batch
+            # re-reported after a rollback cannot be reborn as a fresh stage.
+            if (exp_ver, exp_gen) != self._live_fence():
+                raise StagedBatchFencedError(
+                    f"Delivery for {batch_key} carries stale fence v{exp_ver}/g{exp_gen}; "
+                    "live checkpoint differs after rollback or retraction"
+                )
+            merged = []
+            received = set()
 
-            commit_res = self._store.commit_batch(CommitRequest(
-                batch_key=batch_key, query_id=query_id, expected_version=exp_ver,
-                expected_generation=exp_gen, next_state=update_receipt.updated_state,
-                summary=summary, guard_decisions=tuple(decisions.values()),
-                note=str(payload.get("note", f"rank-commit:{query_id}")),
-            ))
-            self._sync_downstream()
-            if not commit_res.idempotent_replay:
-                self._batch_partials[batch_key] = partials
-                self._batch_summaries[batch_key] = summary
+        merged.extend(parsed)
+        received.update(c.depot_id for c in parsed)
 
+        state = StagedBatchState(
+            batch_key=batch_key, query_id=query_id, window_cutoff_ts=cutoff_ts,
+            expected_depots=expected_depots, opened_version=exp_ver,
+            opened_generation=exp_gen, micro_batch_size=micro_size,
+            target_profile=dict(target.to_dict()), candidate_count=len(merged),
+            received_depots=tuple(sorted(received)),
+            deliveries=(existing.deliveries + 1) if existing is not None else 1,
+        )
+
+        if not state.is_complete:
+            # Preview is available on demand (``preview_staged_batch`` / the
+            # preview endpoint) without paying a full ranking pass per delivery;
+            # neither the official leaderboard nor the training update lands yet.
+            self._staged_batches[batch_key] = state
+            self._staged_parsed[batch_key] = tuple(merged)
             return {
-                "commit": commit_res.to_dict(), "batch": prepared.summary(),
-                "cohort_active": cohort_stats.active_count, "summary": summary.to_dict(),
-                "distribution": distribution.to_dict(),
-                "guard_decisions": {k: v.to_dict() for k, v in decisions.items()},
-                "ranker_update": update_receipt.to_dict(),
+                "stage": "preview", "staged": state.to_dict(),
+                "preview": None, "commit": None, "ranker_update": None,
             }
+
+        # Final depot arrived: the official board and the training step go live
+        # together, in a single transactional commit, across all accumulated hides.
+        receipt, _partials, _summary = self._evaluate(
+            batch_key, query_id, cutoff_ts, micro_size, target, merged,
+            exp_ver, exp_gen, note, commit=True,
+        )
+        self._staged_batches.pop(batch_key, None)
+        self._staged_parsed.pop(batch_key, None)
+        return {
+            "stage": "official", "staged": state.to_dict(),
+            "preview": None, **receipt,
+        }
+
+    def _live_fence(self) -> tuple[int, int]:
+        active = self._store.get_active_checkpoint()
+        return (active.version_id, active.generation)
+
+    def _fence_staged_after_generation_bump(self) -> list[str]:
+        """Drop staged batches whose opening fence is no longer the live checkpoint."""
+        live = self._live_fence()
+        fenced = [
+            state.batch_key for state in self._staged_batches.values()
+            if (state.opened_version, state.opened_generation) != live
+        ]
+        for key in fenced:
+            self._staged_batches.pop(key, None)
+            self._staged_parsed.pop(key, None)
+            self._fenced_batches.add(key)
+        return fenced
+
+    def preview_staged_batch(self, batch_key: str) -> dict[str, Any]:
+        """Preview the material staged so far without touching the official board."""
+        with self._lock:
+            state = self._staged_batches.get(batch_key)
+            if state is None:
+                raise CurateStoreError(f"No staged batch found for batch_key={batch_key}")
+            target = self._batcher.parse_target_profile(state.target_profile)
+            parsed = list(self._staged_parsed[batch_key])
+            receipt, _partials, _summary = self._evaluate(
+                batch_key, state.query_id, state.window_cutoff_ts, state.micro_batch_size,
+                target, parsed, state.opened_version, state.opened_generation,
+                f"preview:{state.query_id}", commit=False,
+            )
+            return {
+                "stage": "preview", "staged": state.to_dict(),
+                "preview": receipt, "commit": None,
+            }
+
+    def get_staged_batches(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                state.to_dict()
+                for state in sorted(self._staged_batches.values(), key=lambda s: s.batch_key)
+            ]
 
     def retract_late_depot(self, batch_key: str, depot_id: str) -> dict[str, Any]:
         """Retract a late or defective depot shard with exact rational subtraction."""
@@ -147,6 +352,7 @@ class VellumLeatherRankPipeline:
                 batch_key, target_part.shard_id, revised, active.version_id, active.generation
             )
             self._batch_summaries[batch_key] = revised
+            self._fence_staged_after_generation_bump()
             self._sync_downstream()
             return {"retraction": res.to_dict(), "revised_summary": revised.to_dict()}
 
@@ -156,6 +362,9 @@ class VellumLeatherRankPipeline:
         """Roll back checkpoint version and isolate stale downstream accumulators."""
         with self._lock:
             rb = self._store.rollback_to_version(target_version_id, expected_version)
+            # Generation bump invalidates every in-flight staged batch opened on
+            # the abandoned branch: incomplete old batches can never be promoted.
+            fenced = self._fence_staged_after_generation_bump()
             self._sync_downstream()
             return {
                 "rollback": rb.to_dict(),
@@ -164,6 +373,7 @@ class VellumLeatherRankPipeline:
                     "active_version": self._guard.active_version,
                     "active_generation": self._guard.active_generation,
                 },
+                "fenced_staged_batches": fenced,
             }
 
     def get_versions_snapshot(self) -> dict[str, Any]:
@@ -172,6 +382,7 @@ class VellumLeatherRankPipeline:
                 "active": self._store.get_active_checkpoint().to_dict(),
                 "versions": [v.to_dict() for v in self._store.list_versions()],
                 "acid_holds": [h.to_dict() for h in self._store.list_acid_holds()],
+                "staged_batches": self.get_staged_batches(),
             }
 
     def run_demo_diagnostics(self, sample_dir: Path | None = None) -> dict[str, Any]:
@@ -197,6 +408,7 @@ class VellumLeatherRankPipeline:
         cutoff = 1735689600
         parity_report = self._parity.verify_parity(pool, target, cutoff_ts=cutoff)
         memory_probe = self._parity.run_memory_probe(small_n=40, large_n=160)
+        overhead = self._parity.run_delivery_overhead(items_per_batch=40, repeats=5)
 
         replay = VellumLeatherRankPipeline(":memory:")
         try:
@@ -230,6 +442,7 @@ class VellumLeatherRankPipeline:
             return {
                 "status": "ok", "parity": parity_report.to_dict(),
                 "memory_probe": memory_probe.to_dict(),
+                "delivery_overhead": overhead.to_dict(),
                 "fault_checks": {
                     "initial_version": c1["commit"]["checkpoint"]["version_id"],
                     "retracted_depot": "depot-milan",

@@ -53,6 +53,16 @@ class TestFolioParityBench(unittest.TestCase):
         self.assertEqual(t1, t2)
         self.assertEqual(p1, p2)
 
+    def test_staged_delivery_stays_within_resource_budget(self) -> None:
+        report = self.svc.run_delivery_overhead(items_per_batch=32, repeats=5, seed=9818)
+        self.assertEqual(report.deliveries, 4)
+        self.assertTrue(report.within_budget, report.to_dict())
+        self.assertLessEqual(report.p95_ratio, 1.20)
+        self.assertLessEqual(report.peak_memory_ratio, 1.20)
+        self.assertGreater(report.staged_peak_kb, 0.0)
+        with self.assertRaises(FolioParityError):
+            self.svc.run_delivery_overhead(items_per_batch=0)
+
     def test_invalid_arguments_raise_parity_error(self) -> None:
         with self.assertRaises(FolioParityError):
             generate_synthetic_pool(0)

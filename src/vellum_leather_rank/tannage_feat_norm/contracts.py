@@ -74,6 +74,11 @@ class NormalizedHideFeature:
     target_affinity: float
     mismatch_confidence: float
     relevance_label: float
+    # Per-hide trust multiplier in [0.0, 1.0] contributed by conservation guards.
+    # Attached to the feature (rather than the whole depot shard) so borderline
+    # acid hides keep their place in the ranking while scoring and gradient
+    # updates reflect their reduced confidence.
+    confidence_weight: float = 1.0
 
     def z_vector(self) -> tuple[float, float, float, float]:
         return (
@@ -96,4 +101,5 @@ class NormalizedHideFeature:
             "target_affinity": self.target_affinity,
             "mismatch_confidence": self.mismatch_confidence,
             "relevance_label": self.relevance_label,
+            "confidence_weight": self.confidence_weight,
         }

@@ -15,6 +15,7 @@ from ..folio_query_batch.service import FolioQueryBatchService
 from ..tannage_feat_norm.service import TannageFeatNormService
 from .contracts import (
     BenchMetrics,
+    DeliveryOverheadReport,
     FolioParityError,
     MemoryProbeReport,
     ParityModeResult,
@@ -186,4 +187,77 @@ class FolioParityBenchService:
         return BenchMetrics(
             items_per_batch, batch_count, total_items, elapsed,
             total_items / elapsed, sorted_lat[p95_idx], peak_bytes / 1024.0,
+        )
+
+    def run_delivery_overhead(
+        self,
+        items_per_batch: int = 64,
+        repeats: int = 5,
+        seed: int = 9818,
+        max_growth_ratio: float = 0.20,
+    ) -> DeliveryOverheadReport:
+        """Compare staged per-depot delivery against whole-pool submission.
+
+        Both paths commit the exact same pool; the staged path merely splits the
+        candidates into one delivery per depot. p95 latency and peak memory are
+        sampled under ``tracemalloc`` so deviations from the whole-batch baseline
+        are observable. The pipeline is imported lazily to keep the dependency
+        graph acyclic.
+        """
+        from ..pipeline import VellumLeatherRankPipeline
+
+        if items_per_batch <= 0 or repeats <= 0:
+            raise FolioParityError("items_per_batch and repeats must be positive")
+        target, pool = generate_synthetic_pool(items_per_batch, seed=seed)
+        base = {"query_id": f"overhead-{seed}", "window_cutoff_ts": 1735689600,
+                "target_profile": target.to_dict()}
+        depots = sorted({c.depot_id for c in pool})
+        payloads = {d: [c.to_dict() for c in pool if c.depot_id == d] for d in depots}
+        whole = [c.to_dict() for c in pool]
+
+        def _timed(fn) -> float:
+            t0 = time.perf_counter()
+            fn()
+            return (time.perf_counter() - t0) * 1000.0
+
+        def _baseline_run(idx: int) -> None:
+            p = VellumLeatherRankPipeline(":memory:")
+            try:
+                p.submit_rank_commit({**base, "batch_key": f"whole-{idx}", "candidates": whole})
+            finally:
+                p.close()
+
+        def _staged_run(idx: int) -> None:
+            p = VellumLeatherRankPipeline(":memory:")
+            try:
+                for depot in depots:
+                    p.submit_rank_commit({
+                        **base, "batch_key": f"split-{idx}",
+                        "expected_depots": depots, "candidates": payloads[depot],
+                    })
+            finally:
+                p.close()
+
+        def _measure(fn) -> tuple[float, float]:
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            tracemalloc.reset_peak()
+            latencies = []
+            for idx in range(repeats):
+                latencies.append(_timed(lambda i=idx: fn(i)))
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+            latencies.sort()
+            p95 = latencies[min(len(latencies) - 1, max(0, int(len(latencies) * 0.95)))]
+            return p95, peak_bytes / 1024.0
+
+        base_p95, base_peak = _measure(_baseline_run)
+        staged_p95, staged_peak = _measure(_staged_run)
+        return DeliveryOverheadReport(
+            items_per_batch=items_per_batch, deliveries=len(depots),
+            baseline_p95_ms=base_p95, staged_p95_ms=staged_p95,
+            baseline_peak_kb=base_peak, staged_peak_kb=staged_peak,
+            max_growth_ratio=max_growth_ratio,
         )

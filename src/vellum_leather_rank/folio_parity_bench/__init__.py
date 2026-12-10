@@ -2,6 +2,7 @@
 
 from .contracts import (
     BenchMetrics,
+    DeliveryOverheadReport,
     FolioParityError,
     MemoryProbeReport,
     ParityModeResult,
@@ -14,6 +15,7 @@ from .service import (
 
 __all__ = [
     "BenchMetrics",
+    "DeliveryOverheadReport",
     "FolioParityBenchService",
     "FolioParityError",
     "MemoryProbeReport",

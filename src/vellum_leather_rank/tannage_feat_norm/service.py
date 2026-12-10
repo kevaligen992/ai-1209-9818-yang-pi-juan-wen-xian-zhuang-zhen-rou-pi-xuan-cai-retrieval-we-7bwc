@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal, getcontext
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from ..folio_query_batch.contracts import HideCandidate, TargetProfile
 from .contracts import (
@@ -193,10 +193,25 @@ class TannageFeatNormService:
         candidates: Iterable[HideCandidate],
         target: TargetProfile,
         stats: CohortStats | None = None,
+        confidences: Mapping[str, float] | None = None,
     ) -> tuple[CohortStats, tuple[NormalizedHideFeature, ...]]:
-        """Normalize active candidates and assign zeroed vectors to masked entries."""
+        """Normalize active candidates and assign zeroed vectors to masked entries.
+
+        ``confidences`` optionally supplies a per-lot conservation credibility in
+        ``[0.0, 1.0]``. Edge-acid hides keep ranking but carry a reduced weight so
+        both scoring and ranker training treat them as less trustworthy.
+        """
         cand_list = list(candidates)
         cohort_stats = stats if stats is not None else self.fit_cohort_stats(cand_list)
+        conf_map = confidences or {}
+
+        def _confidence_for(lot_id: str) -> float:
+            raw = float(conf_map.get(lot_id, 1.0))
+            if not math.isfinite(raw) or raw < 0.0 or raw > 1.0:
+                raise TannageNormError(
+                    f"confidence for {lot_id} must be finite and within [0, 1]: {raw}"
+                )
+            return raw
 
         normalized: list[NormalizedHideFeature] = []
         for item in cand_list:
@@ -214,6 +229,7 @@ class TannageFeatNormService:
                         target_affinity=0.0,
                         mismatch_confidence=0.0,
                         relevance_label=0.0,
+                        confidence_weight=0.0,
                     )
                 )
                 continue
@@ -246,6 +262,7 @@ class TannageFeatNormService:
                     target_affinity=affinity,
                     mismatch_confidence=confidence,
                     relevance_label=item.relevance_label,
+                    confidence_weight=_confidence_for(item.lot_id),
                 )
             )
         return cohort_stats, tuple(normalized)

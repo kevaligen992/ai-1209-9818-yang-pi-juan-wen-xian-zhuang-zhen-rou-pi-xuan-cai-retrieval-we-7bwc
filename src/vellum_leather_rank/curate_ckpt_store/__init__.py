@@ -9,6 +9,7 @@ from .contracts import (
     OptimisticConcurrencyError,
     RetractionResult,
     RollbackResult,
+    StagedBatchFencedError,
 )
 from .service import CurateCkptStoreService
 
@@ -22,4 +23,5 @@ __all__ = [
     "OptimisticConcurrencyError",
     "RetractionResult",
     "RollbackResult",
+    "StagedBatchFencedError",
 ]

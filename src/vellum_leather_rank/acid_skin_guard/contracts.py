@@ -20,6 +20,13 @@ class AcidGuardConfig:
     quarantine_ph_below: float = 3.5
     attenuate_ph_below: float = 4.3
     min_shrinkage_c: float = 58.0
+    # Hides within this margin above min_shrinkage_c are treated as edge-acid
+    # material: still rankable, but scored and trained at reduced confidence.
+    edge_shrinkage_margin_c: float = 6.0
+    # Hides whose pH sits within this margin above attenuate_ph_below are on the
+    # acid edge of the accepted band and carry reduced credibility.
+    edge_ph_margin: float = 0.35
+    edge_credibility: float = 0.5
     mad_outlier_sigma: float = 3.5
     soft_attenuation: float = 0.35
     temperature: float = 1.0

@@ -103,16 +103,25 @@ class BindingRankAccService:
         for feat in features:
             if not feat.active:
                 continue
+            cred = float(feat.confidence_weight)
+            if not math.isfinite(cred) or cred < 0.0 or cred > 1.0:
+                raise BindingRankAccError(
+                    f"confidence_weight for {feat.lot_id} must be finite and within [0, 1]: {cred}"
+                )
             z = feat.z_vector()
             pred = (
                 w[0] * z[0] + w[1] * z[1] + w[2] * z[2] + w[3] * z[3]
                 + ref.bias + AFFINITY_BIAS_COEFF * feat.target_affinity
             )
+            # Edge-acid hides still contribute, but both their residual gradient
+            # and loss carry a conservation-credibility sample weight so training
+            # leans on trusted material without dropping the hide entirely.
             err_q = _q(pred - feat.relevance_label, scale)
-            loss_acc += err_q * err_q
-            bias_acc += err_q
+            cred_q = _q(cred, scale)
+            loss_acc += err_q * err_q * cred_q
+            bias_acc += err_q * cred_q
             for idx in range(4):
-                grad_acc[idx] += err_q * _q(z[idx], scale)
+                grad_acc[idx] += err_q * cred_q * _q(z[idx], scale)
             active_count += 1
 
         return MicroGradPacket(

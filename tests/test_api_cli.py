@@ -47,6 +47,35 @@ class TestApiAndCli(unittest.TestCase):
         st_v, body_v = self.app.handle_request("GET", "/api/v1/vellum/versions")
         self.assertEqual(st_v, 200)
         self.assertEqual(len(body_v["versions"]), 1)
+        self.assertIn("staged_batches", body_v)
+
+    def test_staged_preview_routes_round_trip(self) -> None:
+        payload = _sample_payload("api-staged-01")
+        payload["expected_depots"] = ["depot-basel", "depot-florence", "depot-milan", "depot-vienna"]
+        payload["candidates"] = [
+            c for c in payload["candidates"] if c["depot_id"] in ("depot-basel", "depot-vienna")
+        ]
+        st_p, body_p = self.app.handle_request(
+            "POST", "/api/v1/vellum/rank-commit", json.dumps(payload).encode("utf-8")
+        )
+        self.assertEqual(st_p, 200)
+        self.assertEqual(body_p["stage"], "preview")
+        self.assertIsNone(body_p["commit"])
+
+        st_s, body_s = self.app.handle_request("GET", "/api/v1/vellum/staged")
+        self.assertEqual(st_s, 200)
+        self.assertEqual(body_s["staged_batches"][0]["batch_key"], "api-staged-01")
+        self.assertTrue(body_s["staged_batches"][0]["missing_depots"])
+
+        st_prev, body_prev = self.app.handle_request(
+            "POST", "/api/v1/vellum/preview", json.dumps({"batch_key": "api-staged-01"}).encode("utf-8")
+        )
+        self.assertEqual(st_prev, 200)
+        self.assertEqual(body_prev["stage"], "preview")
+        self.assertIn("ranked_lot_ids", body_prev["preview"]["summary"])
+
+        st_bad, _ = self.app.handle_request("POST", "/api/v1/vellum/preview", b"{}")
+        self.assertEqual(st_bad, 400)
 
     def test_rank_commit_retract_rollback_and_cross_module_isolation(self) -> None:
         payload_b = _sample_payload("api-batch-01", "codex_binding_pool_b.json")

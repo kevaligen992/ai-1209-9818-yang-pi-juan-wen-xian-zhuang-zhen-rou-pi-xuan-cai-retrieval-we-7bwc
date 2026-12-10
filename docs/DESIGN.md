@@ -56,6 +56,27 @@ Floating-point addition depends on grouping and traversal order. `archive_shard_
 
 Candidate ranking probabilities are computed in peak-shifted log-domain so logits spanning `[-1e6, +1e6]` produce finite log-partition values and normalized probabilities summing to `1.0`.
 
+### 2.5 Per-Hide Conservation Credibility
+
+The depot-level triad (accept / attenuate / quarantine) is complemented by a per-hide pass, `acid_skin_guard.candidate_credibilities`, that assigns each hide a `confidence_weight` in `[0, 1]`:
+
+- Edge-acid hides (pH just above the attenuation band, or shrinkage temperature just above the quarantine floor) keep their place on the leaderboard but score with `edge_credibility` (default `0.5`).
+- Quarantined depots contribute `0.0`; trusted hides contribute `1.0`.
+
+`tannage_feat_norm.normalize_cohort` threads the map into `NormalizedHideFeature.confidence_weight`. `archive_shard_sum` multiplies the quantized raw/affinity/confidence scores by `depot_attenuation × credibility` while keeping the hide in `candidate_scores`, and `binding_rank_acc.compute_micro_grad` scales both the gradient and squared loss by the same weight. A marginal hide therefore influences ranking and training in proportion to its credibility rather than silently dominating either.
+
+### 2.6 Staged Multi-Delivery Batching
+
+A pool may physically arrive depot-by-depot. With an `expected_depots` manifest, `submit_rank_commit` accumulates parsed deliveries under one `batch_key`:
+
+- Until every expected depot reports in, the call returns `stage="preview"` and leaves the checkpoint and ranker untouched. A full preview board remains computable on demand via `preview_staged_batch`.
+- When the final delivery arrives, all accumulated hides run through one normal pipeline pass, and the official leaderboard, `acid_holds`, and ranker weight update commit atomically as a single checkpoint version.
+- Canonical lot ordering, exact rational shard sums, and gradient accumulation make the completed result identical to a single-shot commit regardless of arrival order.
+
+Fencing: a staged batch records the `(version, generation)` it opened on. `rollback_to_version` and `retract_depot_shard` bump `generation`; `_fence_staged_after_generation_bump` drops and tombstones in-flight batches, and any later delivery for a fenced `batch_key` raises `StagedBatchFencedError`. An incomplete old batch can never be promoted, even when its missing depots eventually arrive.
+
+Resource envelope: `folio_parity_bench.run_delivery_overhead` measures p95 latency and `tracemalloc` peak memory for the staged path against a whole-pool commit of the same candidates, and `run_fault_replay` reports it as `delivery_overhead`, asserting both ratios stay within +20% of the baseline.
+
 ## 3. Transactional Concurrency & Cross-Module Rollback Isolation
 
 `curate_ckpt_store` persists state in SQLite WAL mode across three tables:

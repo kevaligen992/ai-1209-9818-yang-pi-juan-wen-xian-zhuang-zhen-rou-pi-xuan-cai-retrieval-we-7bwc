@@ -93,11 +93,17 @@ class ArchiveShardSumService:
         aff_q = quantize_fraction(feature.target_affinity, self._scale)
         conf_q = quantize_fraction(feature.mismatch_confidence, self._scale)
         rel_q = quantize_fraction(feature.relevance_label, self._scale)
+        cred_q = quantize_fraction(feature.confidence_weight, self._scale)
+        if cred_q < Fraction(0, 1) or cred_q > Fraction(1, 1):
+            raise ArchiveShardSumError(
+                f"credibility for {feature.lot_id} must lie in [0, 1]: {feature.confidence_weight}"
+            )
         linear = w_q[0] * z_q[0] + w_q[1] * z_q[1] + w_q[2] * z_q[2] + w_q[3] * z_q[3] + bias_q
         return QuantizedCandidateScore(
             lot_id=feature.lot_id, depot_id=feature.depot_id, tannage=feature.tannage,
             raw_score=linear + AFFINITY_COEFF * aff_q,
             affinity_q=aff_q, confidence_q=conf_q, relevance_q=rel_q,
+            credibility_q=cred_q,
         )
 
     def build_shard_partial(
@@ -124,17 +130,19 @@ class ArchiveShardSumService:
             if not feat.active:
                 continue
             scored = self.score_feature(feat, weights=weights, bias=bias)
-            if atten_q != Fraction(1, 1):
+            cred_q = scored.credibility_q
+            eff_q = atten_q * cred_q
+            if eff_q != Fraction(1, 1):
                 scored = QuantizedCandidateScore(
                     scored.lot_id, scored.depot_id, scored.tannage,
-                    scored.raw_score * atten_q, scored.affinity_q * atten_q,
-                    scored.confidence_q * atten_q, scored.relevance_q,
+                    scored.raw_score * eff_q, scored.affinity_q * eff_q,
+                    scored.confidence_q * eff_q, scored.relevance_q, cred_q,
                 )
             z_q = tuple(quantize_fraction(v, self._scale) * atten_q for v in feat.z_vector())
             feat_acc = _combine_vec(feat_acc, (z_q[0], z_q[1], z_q[2], z_q[3]), 1)
             score_acc += scored.raw_score
             aff_acc += scored.affinity_q
-            conf_acc += scored.confidence_q
+            conf_acc += scored.confidence_q * eff_q
             scored_items.append(scored)
             active_count += 1
 

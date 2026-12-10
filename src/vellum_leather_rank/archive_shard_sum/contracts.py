@@ -21,6 +21,10 @@ class QuantizedCandidateScore:
     affinity_q: Fraction
     confidence_q: Fraction
     relevance_q: Fraction
+    # Effective conservation credibility applied to this hide's score in [0, 1].
+    # 1.0 marks fully trusted material; edge-acid hides carry a lower value yet
+    # remain in the ranked listing.
+    credibility_q: Fraction = Fraction(1, 1)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -32,6 +36,7 @@ class QuantizedCandidateScore:
             "affinity": float(self.affinity_q),
             "confidence": float(self.confidence_q),
             "relevance": float(self.relevance_q),
+            "credibility": float(self.credibility_q),
         }
 
 

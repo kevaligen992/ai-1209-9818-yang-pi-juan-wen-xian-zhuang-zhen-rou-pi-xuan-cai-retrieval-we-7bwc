@@ -103,3 +103,50 @@ class BenchMetrics:
             "p95_ms": round(self.p95_ms, 4),
             "peak_memory_kb": round(self.peak_memory_kb, 2),
         }
+
+
+@dataclass(frozen=True)
+class DeliveryOverheadReport:
+    """Staged multi-delivery resource envelope compared with the whole-batch baseline.
+
+    The staged path splits one large pool into per-depot deliveries. Its tail
+    latency (p95) and peak memory must stay within ``max_growth_ratio`` (default
+    20%) of submitting the same pool in a single shot.
+    """
+
+    items_per_batch: int
+    deliveries: int
+    baseline_p95_ms: float
+    staged_p95_ms: float
+    baseline_peak_kb: float
+    staged_peak_kb: float
+    max_growth_ratio: float
+
+    @property
+    def p95_ratio(self) -> float:
+        return self.staged_p95_ms / self.baseline_p95_ms if self.baseline_p95_ms > 0 else 1.0
+
+    @property
+    def peak_memory_ratio(self) -> float:
+        return self.staged_peak_kb / self.baseline_peak_kb if self.baseline_peak_kb > 0 else 1.0
+
+    @property
+    def within_budget(self) -> bool:
+        return (
+            self.p95_ratio <= 1.0 + self.max_growth_ratio
+            and self.peak_memory_ratio <= 1.0 + self.max_growth_ratio
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "items_per_batch": self.items_per_batch,
+            "deliveries": self.deliveries,
+            "baseline_p95_ms": round(self.baseline_p95_ms, 4),
+            "staged_p95_ms": round(self.staged_p95_ms, 4),
+            "baseline_peak_kb": round(self.baseline_peak_kb, 2),
+            "staged_peak_kb": round(self.staged_peak_kb, 2),
+            "p95_ratio": round(self.p95_ratio, 3),
+            "peak_memory_ratio": round(self.peak_memory_ratio, 3),
+            "max_growth_ratio": self.max_growth_ratio,
+            "within_budget": self.within_budget,
+        }

@@ -86,6 +86,10 @@ class AcidSkinGuardService:
             raise AcidSkinGuardError("soft_attenuation must lie in (0, 1]")
         if self._config.temperature <= 0.0:
             raise AcidSkinGuardError("temperature must be positive")
+        if self._config.edge_shrinkage_margin_c < 0.0 or self._config.edge_ph_margin < 0.0:
+            raise AcidSkinGuardError("edge margins must be non-negative")
+        if not (0.0 < self._config.edge_credibility <= 1.0):
+            raise AcidSkinGuardError("edge_credibility must lie in (0, 1]")
         if active_version <= 0 or active_generation <= 0:
             raise AcidSkinGuardError("active_version and active_generation must be positive")
         self._active_version = active_version
@@ -125,6 +129,15 @@ class AcidSkinGuardService:
         if not depot_shards:
             return {}
 
+        decisions = self._classify_shards(depot_shards, ranker_version, generation)
+        return decisions
+
+    def _classify_shards(
+        self,
+        depot_shards: Mapping[str, Sequence[HideCandidate]],
+        ranker_version: int,
+        generation: int,
+    ) -> dict[str, ShardGuardDecision]:
         depot_means: dict[str, float] = {}
         active_map: dict[str, list[HideCandidate]] = {}
         for depot_id in sorted(depot_shards):
@@ -210,6 +223,48 @@ class AcidSkinGuardService:
                 generation=generation,
             )
         return decisions
+
+    def candidate_credibilities(
+        self,
+        depot_shards: Mapping[str, Sequence[HideCandidate]],
+        decisions: Mapping[str, ShardGuardDecision] | None = None,
+        ranker_version: int | None = None,
+        generation: int | None = None,
+    ) -> dict[str, float]:
+        """Return per-lot conservation credibility in ``[0.0, 1.0]``.
+
+        Edge-acid hides (pH or shrinkage temperature close to the red-rot
+        quarantine boundary) remain eligible for the ranking board but carry
+        reduced credibility. Downstream scoring and ranker training multiply
+        their contribution by this factor, so later recommendations are not
+        dragged around by marginal material.
+        """
+        if decisions is None:
+            if ranker_version is None or generation is None:
+                ranker_version = self._active_version
+                generation = self._active_generation
+            decisions = self._classify_shards(depot_shards, ranker_version, generation)
+
+        cfg = self._config
+        edge_ph_ceiling = cfg.attenuate_ph_below + cfg.edge_ph_margin
+        edge_shrink_ceiling = cfg.min_shrinkage_c + cfg.edge_shrinkage_margin_c
+        cred_map: dict[str, float] = {}
+        for depot_id, candidates in depot_shards.items():
+            decision = decisions.get(depot_id)
+            if decision is not None and decision.status == "quarantine":
+                base = 0.0
+            else:
+                base = 1.0
+            for cand in candidates:
+                if (
+                    cand.ph < edge_ph_ceiling
+                    or cand.shrinkage_c < edge_shrink_ceiling
+                ):
+                    cred = min(base, cfg.edge_credibility)
+                else:
+                    cred = base
+                cred_map[cand.lot_id] = cred
+        return cred_map
 
     def normalize_ranked_candidates(
         self,

@@ -39,6 +39,16 @@ ROUTE_TABLE = (
         "path": "/api/v1/vellum/retract",
         "summary": "Retract a late or defective depot shard with exact rational subtraction",
     },
+    {
+        "method": "GET",
+        "path": "/api/v1/vellum/staged",
+        "summary": "List in-flight multi-delivery batches and their missing depots",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/vellum/preview",
+        "summary": "Preview a partially delivered batch without touching the official board",
+    },
 )
 
 
@@ -124,6 +134,20 @@ class VellumHttpApp:
                     batch_key=batch_key,
                     depot_id=depot_id,
                 )
+                return (int(HTTPStatus.OK), result)
+
+            if verb == "GET" and parsed_path == "/api/v1/vellum/staged":
+                return (
+                    int(HTTPStatus.OK),
+                    {"staged_batches": self._pipeline.get_staged_batches()},
+                )
+
+            if verb == "POST" and parsed_path == "/api/v1/vellum/preview":
+                payload = self._decode_json(body)
+                batch_key = str(payload.get("batch_key", "")).strip()
+                if not batch_key:
+                    raise ValueError("batch_key is required")
+                result = self._pipeline.preview_staged_batch(batch_key=batch_key)
                 return (int(HTTPStatus.OK), result)
 
             return (

@@ -64,14 +64,33 @@ Request body:
   "micro_batch_size": 4,
   "expected_version": 1,
   "expected_generation": 1,
+  "expected_depots": ["depot-basel", "depot-florence", "depot-milan"],
   "target_profile": {"ph": 5.4, "shrinkage_c": 74.0, "thickness_mm": 1.15, "humidity_compat": 0.86},
   "candidates": []
 }
 ```
 Responses:
 - `200 OK`: commit receipt, reduced summary, probability distribution, guard decisions, and updated ranker state.
+- `200 OK`, staged delivery (`expected_depots` present, depots still missing): `{"stage": "preview", "staged": {...}, "preview": null, "commit": null}`. Nothing is committed; preview is available via `/api/v1/vellum/preview`.
+- `200 OK`, staged delivery complete: `{"stage": "official", ...}` — the official leaderboard and the ranker/training update land together in one checkpoint version.
 - `400 Bad Request`: invalid schema, non-finite numbers, or missing required fields.
-- `409 Conflict`: stale `(expected_version, expected_generation)` conflict.
+- `409 Conflict`: stale `(expected_version, expected_generation)` conflict, or a staged batch fenced by a generation bump (`StagedBatchFencedError`).
+
+#### Staged multi-delivery semantics
+The same pool may arrive in several deliveries keyed by the same `batch_key` with an explicit `expected_depots` manifest:
+- Deliveries may arrive in any order; once all expected depots are present, the reduced summary/leaderboard, guard holds, and ranker weight update are committed atomically and match a single-shot commit of the whole pool exactly.
+- While depots are missing the endpoint returns a preview and never advances the active checkpoint or ranker version.
+- `expected_depots` must be non-empty, unique, and stable for the lifetime of a `batch_key`.
+- A rollback or retraction bumps `generation` and fences every in-flight staged batch. An incomplete old batch can never be promoted afterwards — even its later deliveries are rejected, even if replayed without the stale fence.
+
+### `GET /api/v1/vellum/staged`
+Returns `200 OK` with `{"staged_batches": [...]}`: open batch keys, received/missing depots, candidate counts, and the opening `(version, generation)` fence.
+
+### `POST /api/v1/vellum/preview`
+Request body: `{"batch_key": "..."}`. Returns the preview ranking of the material received so far without committing. `400` when the batch key is unknown.
+
+### Per-hide conservation credibility
+Candidates close to the red-rot boundary (pH below `attenuate_ph_below + edge_ph_margin`, or shrinkage temperature below `min_shrinkage_c + edge_shrinkage_margin_c`) remain eligible for the leaderboard but carry `confidence_weight = edge_credibility` (default `0.5`). Quarantined depots carry `0.0`. The credibility multiplies both the quantized ranking score and the ranker gradient/loss contribution, so degraded edge material does not dominate later recommendations or dominate training. Each `rank-commit` response includes a `credibilities` map keyed by `lot_id`.
 
 ### `POST /api/v1/vellum/retract`
 Request body: `{"batch_key": "...", "depot_id": "..."}`.
@@ -85,7 +104,7 @@ Returns `200 OK` with `rollback`, `active_ranker`, and `guard_fence`.
 
 - `python3 -m vellum_leather_rank.cli demo [--sample-dir DIR] [--db-path PATH]`
 - `python3 -m vellum_leather_rank.cli bench [--items N] [--batches B] [--seed S]`
-- `python3 -m vellum_leather_rank.cli fault-replay`
+- `python3 -m vellum_leather_rank.cli fault-replay` (also reports `delivery_overhead`: staged-vs-whole p95 and peak-memory ratios)
 - `python3 -m vellum_leather_rank.cli serve [--host HOST] [--port PORT] [--db-path PATH]`
 
 ## 5. Planned Phase-2 Schema Additions
